@@ -190,11 +190,22 @@ try {
   await page.screenshot({path:path.join(out,'09-recovered-saved.png'),fullPage:true});
   results.push({test:'save failure protects recording; reload recovers finalized blob and retry verifies save',passed:true});
   await page.getByRole('tab',{name:'Logs',exact:true}).click();
+  // The UI defaults to Latest recording; that is a filtered view, not history.
+  // Check both the most recent recording and all persisted activity explicitly.
+  assert.equal(await page.locator('#logSessionFilter').inputValue(),'latest');
+  await page.waitForFunction(()=>document.querySelector('#activityLog li')?.textContent.includes('MediaRecorder started.'));
+  const latestRows=await page.locator('#activityLog li').allTextContents();
+  assert.ok(latestRows.some(row=>row.includes('MediaRecorder started.')),'Latest recording must be visible');
+  await page.locator('#logSessionFilter').selectOption('all');
   await page.waitForFunction(()=>document.querySelector('#activityLog').textContent.includes('Download completed and file verified.'));
   const {automationActivityLog}=await page.evaluate(()=>chrome.storage.local.get('automationActivityLog'));
-  for(const event of ['schedule_changed','run_attempt','recording_started','capture_stopped','saving','saved','save_failed'])assert.ok(automationActivityLog.some(item=>item.event===event),`Missing log event ${event}`);
+  for(const event of ['schedule_changed','run_attempt','recording_started','capture_stopped','saving','saved','save_failed']){
+    assert.ok(automationActivityLog.some(item=>item.event===event),`Missing stored log event ${event}`);
+  }
+  assert.ok(await page.locator('#activityLog li').count()>latestRows.length,'All activity must include events outside the latest recording');
+  assert.match(await page.locator('#activityLog').innerText(),/Save failed; recording retained for retry/);
   await page.screenshot({path:path.join(out,'10-live-logs.png'),fullPage:true});
-  results.push({test:'real worker logs show separate recording, stop, saving, failure and verified-save events',passed:true});
+  results.push({test:'latest-session filter and all-activity log, worker events and verified-save history',passed:true});
   assert.deepEqual(errors,[]);
 } catch(error){
   results.push({test:'browser validation',passed:false,error:error.stack});
