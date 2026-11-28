@@ -47,11 +47,20 @@ jobs:
           RECORDER_TEST_DIST: .test-artifacts/ci-build
         run: node scripts/browser-validation.mjs
       - name: Sequential Teams browser fixtures
+        if: ${{ success() || failure() }}
         env:
           RECORDER_TEST_DIST: .test-artifacts/ci-build
         run: node scripts/sequential-schedules-browser-validation.mjs
-      - uses: actions/upload-artifact@v4
+      - name: Upload CI diagnostics
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
         with:
-          name: screen-recorder-experimental-dist
-          path: .test-artifacts/ci-build
+          name: screen-recorder-ci-evidence
+          path: |
+            .test-artifacts/**/results.json
+            .test-artifacts/**/result.json
+            .test-artifacts/**/failure-diagnostics.json
+            .test-artifacts/**/failure.png
+            .test-artifacts/ci-build/manifest.json
+          if-no-files-found: warn
           retention-days: 7
