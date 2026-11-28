@@ -12,6 +12,7 @@ const {chromium}=await import('playwright');
 await fs.mkdir(out,{recursive:true});
 const extension=path.resolve(process.env.RECORDER_TEST_DIST || 'dist');
 const errors=[];const results=[];
+let failureDiagnostics=null;
 async function poll(check,timeout=10000){
  const end=Date.now()+timeout;
  while(Date.now()<end){const result=await check();if(result)return result;await new Promise(resolve=>setTimeout(resolve,100));}
@@ -123,7 +124,8 @@ try {
   await page.locator('#formatChoice').selectOption('webm');
   await page.getByRole('tab',{name:'Schedules',exact:true}).click();
   await page.getByRole('button',{name:'Edit',exact:true}).click();
-  await page.locator('#scheduleTime').fill(new Date().toTimeString().slice(0,5));
+  // Avoid scheduling in the minute that the fixture is still configuring.
+  await page.locator('#scheduleTime').fill(new Date(Date.now()+120000).toTimeString().slice(0,5));
   await page.getByRole('button',{name:'Save schedule',exact:true}).click();
   await page.getByRole('button',{name:'Enable',exact:true}).click();
   const scheduleId=await page.evaluate(async()=> (await chrome.storage.local.get('automationSchedules')).automationSchedules[0].id);
@@ -140,8 +142,22 @@ try {
   assert.ok(expectedError>=0);errors.splice(expectedError,1);
   results.push({test:'changed target rejected after arming',passed:true});
   await page.screenshot({path:path.join(out,'05-armed.png'),fullPage:true});
-  await page.evaluate(()=>chrome.alarms.create('screen-recorder-automation-poll',{delayInMinutes:0.02,periodInMinutes:1}));
-  await page.waitForFunction(()=>document.getElementById('statusPill').textContent==='Recording',{},{timeout:15000});
+  // Arm first. Then target the NEXT local minute, avoiding stale minute races.
+  // This still drives the real extension scheduler via actual Chrome alarms.
+  const scheduledWindow=await page.evaluate(async scheduleId=>{
+    const {automationSchedules=[]}=await chrome.storage.local.get('automationSchedules');
+    const current=automationSchedules.find(s=>s.id===scheduleId);
+    if(!current?.enabled)throw Error('Synthetic schedule is missing or disabled');
+    const next=new Date(Math.floor(Date.now()/60000)*60000+60000);
+    const weekday=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][next.getDay()];
+    const time=next.toTimeString().slice(0,5);
+    await chrome.storage.local.set({automationSchedules:automationSchedules.map(s=>
+      s.id===scheduleId?{...s,time,weekdays:[weekday]}:s)});
+    return {time,weekday,startsAt:next.toISOString()};
+  },scheduleId);
+  results.push({test:'scheduled fixture clock prepared',passed:true,scheduledWindow});
+  await page.evaluate(()=>chrome.alarms.create('screen-recorder-automation-poll',{delayInMinutes:0.02,periodInMinutes:0.5}));
+  await page.waitForFunction(()=>document.getElementById('statusPill').textContent==='Recording',{},{timeout:110000});
   await page.screenshot({path:path.join(out,'06-scheduled-recording.png'),fullPage:true});
   await page.waitForFunction(()=>document.getElementById('statusPill').textContent==='saved',{},{timeout:90000});
   // The saved pill precedes asynchronous history/cleanup. Wait for this run's
@@ -174,19 +190,54 @@ try {
   await page.screenshot({path:path.join(out,'09-recovered-saved.png'),fullPage:true});
   results.push({test:'save failure protects recording; reload recovers finalized blob and retry verifies save',passed:true});
   await page.getByRole('tab',{name:'Logs',exact:true}).click();
+  // The UI defaults to Latest recording; that is a filtered view, not history.
+  // Check both the most recent recording and all persisted activity explicitly.
+  assert.equal(await page.locator('#logSessionFilter').inputValue(),'latest');
+  await page.waitForFunction(()=>document.querySelector('#activityLog li')?.textContent.includes('MediaRecorder started.'));
+  const latestRows=await page.locator('#activityLog li').allTextContents();
+  assert.ok(latestRows.some(row=>row.includes('MediaRecorder started.')),'Latest recording must be visible');
+  await page.locator('#logSessionFilter').selectOption('all');
   await page.waitForFunction(()=>document.querySelector('#activityLog').textContent.includes('Download completed and file verified.'));
   const {automationActivityLog}=await page.evaluate(()=>chrome.storage.local.get('automationActivityLog'));
-  for(const event of ['schedule_changed','run_attempt','recording_started','capture_stopped','saving','saved','save_failed'])assert.ok(automationActivityLog.some(item=>item.event===event),`Missing log event ${event}`);
+  for(const event of ['schedule_changed','run_attempt','recording_started','capture_stopped','saving','saved','save_failed']){
+    assert.ok(automationActivityLog.some(item=>item.event===event),`Missing stored log event ${event}`);
+  }
+  assert.ok(await page.locator('#activityLog li').count()>latestRows.length,'All activity must include events outside the latest recording');
+  assert.match(await page.locator('#activityLog').innerText(),/Save failed; recording retained for retry/);
   await page.screenshot({path:path.join(out,'10-live-logs.png'),fullPage:true});
-  results.push({test:'real worker logs show separate recording, stop, saving, failure and verified-save events',passed:true});
+  results.push({test:'latest-session filter and all-activity log, worker events and verified-save history',passed:true});
   assert.deepEqual(errors,[]);
 } catch(error){
   results.push({test:'browser validation',passed:false,error:error.stack});
-  const page=context.pages().at(-1);if(page)await page.screenshot({path:path.join(out,'failure.png'),fullPage:true}).catch(()=>{});
+  const page=context.pages().at(-1);
+  if(page){
+    failureDiagnostics=await page.evaluate(async()=>{
+      const local=await chrome.storage.local.get([
+        'automationSchedules','automationRuns','automationActiveRecording',
+        'automationPendingRecording','automationDiagnostic','automationActivityLog',
+        'captureEvents','recordingHistory'
+      ]);
+      return {at:new Date().toISOString(),
+        recorder:{status:document.getElementById('statusPill')?.textContent,
+          detail:document.getElementById('detail')?.textContent},
+        schedules:(local.automationSchedules||[]).map(({id,title,time,weekdays,enabled,launchWindowSeconds})=>
+          ({id,title,time,weekdays,enabled,launchWindowSeconds})),
+        runs:local.automationRuns,
+        activeRecording:local.automationActiveRecording,
+        pendingRecording:local.automationPendingRecording,
+        diagnostic:local.automationDiagnostic,
+        lastActivity:(local.automationActivityLog||[]).slice(-35),
+        lastCaptureEvents:(local.captureEvents||[]).slice(-20),
+        historyCount:(local.recordingHistory||[]).length};
+    }).catch(e=>({diagnosticError:e.message}));
+    await page.screenshot({path:path.join(out,'failure.png'),fullPage:true}).catch(()=>{});
+    await fs.writeFile(path.join(out,'failure-diagnostics.json'),JSON.stringify(failureDiagnostics,null,2));
+    console.error('Recorder fixture diagnostics:',JSON.stringify(failureDiagnostics,null,2));
+  }
   process.exitCode=1;
 } finally {
   clearInterval(sampleTimer);clearInterval(resourceTimer);
-  await fs.writeFile(path.join(out,'results.json'),JSON.stringify({out,results,errors,samples,resourceSamples,limitations:['Synthetic chooser substitution is not real tab capture permission validation','No Teams meeting was joined','CDP heap excludes native and WASM memory; TaskDuration is main-thread CPU time, not whole-browser CPU','Windows process sums include shared working-set pages and sampling may miss short peaks']},null,2));
+  await fs.writeFile(path.join(out,'results.json'),JSON.stringify({out,results,errors,failureDiagnostics,samples,resourceSamples,limitations:['Synthetic chooser substitution is not real tab capture permission validation','No Teams meeting was joined','CDP heap excludes native and WASM memory; TaskDuration is main-thread CPU time, not whole-browser CPU','Windows process sums include shared working-set pages and sampling may miss short peaks']},null,2));
   console.log(JSON.stringify({out,results:results.map(({probe,...rest})=>rest),errors},null,2));
   await context.close();
 }
